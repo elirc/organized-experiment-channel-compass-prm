@@ -215,3 +215,54 @@ Reviewer focus:
 - `src/services/backgroundJobService.ts`: verify jobs move through `RUNNING` to `SUCCEEDED` or `FAILED`.
 - `tests/auth/createAuthedRoute.test.ts`: verify the wrong-role rejection protects the shared route wrapper rather than a single endpoint implementation detail.
 What a junior reviewer might approve without questioning: a leaderboard query that counts reimbursements from outside the requested quarter.
+
+## Reading this journal against the code (verification notes)
+
+**What can and cannot be verified.** `git log` for this repo shows a single commit, "Import channel-compass-prm from Organized Desktop". The six stages and five PR slices above are therefore a narrative of intent; their order cannot be confirmed from history. What *can* be checked is whether each slice's "reviewer focus" holds in the code as it stands. Each item below was checked by reading the cited lines.
+
+### Slice 1 — holds, with one gap the slice did not name
+
+- `rolePermissionMatrix` is at `src/lib/auth/permissions.ts:30-71` and `assertPermission()` at `:81-86`: as described.
+- The sentinel fallback is at `src/lib/auth/visibility.ts:11`, used at `:25` and `:34`: as described.
+- Gap: the slice built `src/lib/auth/session.ts`, but nothing in the reviewer focus asks *who chooses the user*. The header decides (`:14`), and the UI never sends it (`src/lib/query/apiClient.ts:8-14`), so the whole dashboard runs as `CHANNEL_MANAGER` (findings F1/F2).
+
+### Slice 2 — holds; one side effect missing
+
+- `partner.created` audit inside the onboarding transaction: `src/services/partnerService.ts:38-63`. Holds.
+- Visibility in `listPartners()`/`findVisibleById()`: `src/repositories/partnerRepository.ts:31,68`. Holds.
+- Partner access checked before certification write: `src/services/certificationService.ts:30`, before the transaction at `:32`. Holds.
+- Not mentioned: recording a certification changes the leaderboard score (5 points each, `src/services/reportingService.ts:22`) but enqueues no refresh job.
+
+### Slice 3 — holds for single requests; not under concurrency
+
+- Allowed transitions and permission mapping: `src/domain/dealRegistration.ts:12-54`. Holds; confirmed by running the copied function for every role and edge (see `docs/learning/testing-rationale.md`).
+- Transaction and `APPROVED` job enqueue: `src/services/dealRegistrationService.ts:99-154`, enqueue at `:135-150`. Holds.
+- `findVisibleById()` scopes the query itself: `src/repositories/dealRepository.ts:84-87`. Holds.
+- Not mentioned: the status is read before the transaction (`src/services/dealRegistrationService.ts:91`) and the update is not conditional (`src/repositories/dealRepository.ts:133-134`), so concurrent transitions both succeed (finding F3).
+
+### Slice 4 — holds, and the one-to-one model is doing more than the slice says
+
+- `approvedAmount` reloaded and checked: `src/services/mdfService.ts:128,136-138`. Holds, but outside the transaction, contrary to the comment at `:184` (finding F4).
+- `APPROVED -> REIMBURSED` is the only path: `src/domain/mdfRequest.ts:15`. Holds.
+- One-to-one reimbursement: `prisma/schema.prisma:186,193`. Holds; under concurrency this unique key is the *only* thing preventing a double payout.
+- Not mentioned: requests are inserted directly as `SUBMITTED` (`src/repositories/mdfRepository.ts:93`), so the `DRAFT` state the slice's domain file defines is unreachable (finding F10).
+
+### Slice 5 — the "junior reviewer" warning applies to more than reimbursements
+
+- Deal and reimbursement filters are quarter-bounded with `gte`/`lt` (`src/repositories/reportingRepository.ts:43-46`, `:57-60`). Holds.
+- But the deal filter also requires the *current* status to be `APPROVED` (`:42`), so a deal approved in the quarter and later closed as won drops out (finding F5).
+- And the certification filter has only a lower bound: `status: "ACTIVE"` and `expiresAt >= start` (`:68-75`), with no condition on `achievedAt`. A certification earned in 2026 therefore also counts toward any earlier quarter whose start precedes its expiry, e.g. the seeded Acme certification (achieved 2026-01-15, `prisma/seed.ts:134`) is counted for `2025-Q4`. Because `status` is the current status, an expired-and-updated record also vanishes from past quarters. (Finding F14, verified by reading; the query itself was not run.)
+- `RUNNING -> SUCCEEDED | FAILED`: `src/services/backgroundJobService.ts:17,32,36`. Holds, but claiming is not atomic (finding F9).
+
+## Decisions revisited with hindsight from the code
+
+- **Decision 1 (Prisma):** the `DbExecutor` pattern (`src/lib/db.ts:14`) is what made transaction threading cheap here. The cost the journal predicted ("some reporting queries may eventually want raw SQL") already shows: the leaderboard loads every partner with nested deals, MDF requests, and certifications (`src/repositories/reportingRepository.ts:37-81`) and aggregates in JavaScript, which a `GROUP BY` would do in one round trip.
+- **Decision 2 (REST):** the explicit routes made the endpoint inventory in `docs/architecture/README.md` easy to produce by grep. One REST-specific gap: the transition route returns the bare updated row without relations (`src/repositories/dealRepository.ts:133-145`), so clients must refetch.
+- **Decision 3 (partner scoping):** holds for deals, MDF, and partners. The leaderboard was left unscoped (finding F8), which the decision text does not discuss.
+- **Decision 4 (DB-backed jobs):** the journal notes "still needs an operator/scheduler call". Confirmed: there is no scheduler in the repo and no UI calls `/api/jobs/process`. The "limited retry" pain is already present: nothing ever re-queues a `FAILED` job.
+
+## Exercises
+
+1. **Junior — Goal:** for one slice, verify every reviewer-focus bullet yourself. **Check:** your file:line list matches the notes above.
+2. **Mid — Goal:** fix F14 in `listPartnerMetricInputs`. **Check:** certifications count only if `achievedAt < end` and `expiresAt >= start`, and you can say whether `status: "ACTIVE"` should stay.
+3. **Senior — Goal:** rewrite one slice's "What a junior reviewer might approve" line based on what this verification found. **Check:** the new line names a concrete file:line that a reviewer could have caught.

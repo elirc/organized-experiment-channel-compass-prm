@@ -55,6 +55,7 @@
 - What it calls: `src/repositories/backgroundJobRepository.ts` and `src/services/reportingService.ts`.
 - What would break or become insecure if this file were wrong: Jobs could run twice, stay queued forever, or fail without leaving any operational signal.
 - What a junior engineer would likely miswrite here: Not marking the job `RUNNING` before starting work.
+- What the current code still gets wrong: marking `RUNNING` is not the same as *claiming*. `markRunning()` updates `where: { id: jobId }` with no status condition (`src/repositories/backgroundJobRepository.ts:39-46`), after a separate `findMany` (`:24-37`). Two runners that list at the same time both process the job. The `RUNNING` status narrows the window; it does not close it.
 
 ## `prisma/schema.prisma`
 - What it does: Defines the durable shape of the entire system, including workflow enums and cross-cutting tables like `AuditLog` and `BackgroundJob`.
@@ -62,3 +63,60 @@
 - What it calls: No runtime modules; this is the schema source.
 - What would break or become insecure if this file were wrong: The rest of the code would either fight the data model or encode missing guarantees in fragile application logic.
 - What a junior engineer would likely miswrite here: Flattening workflow artifacts into the main table and losing history, traceability, or uniqueness constraints.
+
+## Additional load-bearing files the original list skipped
+
+### `src/lib/auth/session.ts`
+- What it does: Turns the `x-demo-user-id` header (default `demo-channel-manager`) into a `RequestSession` by loading the user row (`:13-29`).
+- What calls it: only `src/lib/http/route-handlers.ts:34`. The Vitest file mocks it (`tests/auth/createAuthedRoute.test.ts:5-7`).
+- What it calls: `src/repositories/userRepository.ts:10-22`.
+- What would break or become insecure if this file were wrong: it *is* the identity of every request. Today it trusts the header to choose the user (finding F2), which is acceptable only for a local demo.
+- What a junior engineer would likely miswrite here: reading `role` straight from a header or cookie instead of from the database row.
+
+### `src/lib/errors.ts`
+- What it does: Defines the five `AppError` subclasses and `normalizeError()` (`:44-54`).
+- What calls it: everything that throws, plus the wrapper at `src/lib/http/route-handlers.ts:43`.
+- What it calls: `zod` (for `ZodError`). This single import is why none of the domain files can run without dependencies: they import `ConflictError` from here.
+- What would break if this file were wrong: every client-visible status code.
+- What a junior engineer would likely miswrite here: returning `error.message` for unknown errors, leaking internals. This file avoids that; its gap is the opposite one (it also drops the error without logging).
+
+### `src/lib/time.ts`
+- What it does: `currentQuarterLabel()` and `getQuarterBounds()` (`:7-24`), the only date logic in the app.
+- What calls it: `src/app/api/reports/leaderboard/route.ts:14`, `src/services/dealRegistrationService.ts:142`, `src/services/mdfService.ts:161`, `src/services/backgroundJobService.ts:27`, `src/services/reportingService.ts:27`.
+- What it calls: nothing.
+- What would break if this file were wrong: every leaderboard number, silently. A local-time getter instead of `getUTCMonth()` would shift quarter boundaries by the server's offset.
+- What a junior engineer would likely miswrite here: inclusive `23:59:59` end bounds. The real gap is input validation (finding F7, verified by running the copied function).
+
+### `src/services/reportingService.ts`
+- What it does: `computeScore()` (`:12-24`), `buildLeaderboardRows()` (`:26-60`), `getLeaderboard()` (`:63-89`), `refreshLeaderboardSnapshot()` (`:91-115`).
+- What calls it: `src/app/api/reports/leaderboard/route.ts:15` and `src/services/backgroundJobService.ts:29`.
+- What it calls: `src/repositories/reportingRepository.ts` and `src/lib/time.ts`.
+- What would break if this file were wrong: partner rankings, which in a real PRM drive tier upgrades and incentive payouts.
+- What a junior engineer would likely miswrite here: summing `Decimal` objects with `+` (string concatenation or `NaN`) instead of converting with `Number(...)` first, as `:33` and `:37` do.
+
+### `src/lib/query/apiClient.ts`
+- What it does: The single `fetch` wrapper for every hook (`:7-23`); unwraps `{ data }` and throws `payload.error` on non-2xx.
+- What calls it: all five hooks in `src/hooks/`.
+- What it calls: `fetch`.
+- What would break if this file were wrong: the whole UI. Today it is also the reason the UI always acts as the default user: it never sets `x-demo-user-id` (finding F1). And it calls `response.json()` before checking `response.ok` (`:16-18`), so a non-JSON error page (for example a framework-level 404 HTML page) surfaces as a JSON parse error rather than the HTTP status.
+- What a junior engineer would likely miswrite here: checking `response.ok` but discarding the server's `error` message.
+
+## Blast-radius ranking
+
+If you could only review five files before a release, the reading of this codebase suggests this order, by "how many requests break or leak if this file is wrong":
+
+| Rank | File | Requests affected | Failure mode |
+| --- | --- | --- | --- |
+| 1 | `src/lib/http/route-handlers.ts` | all 13 handlers | auth bypass or raw errors |
+| 2 | `src/lib/auth/session.ts` | all 13 handlers | wrong identity |
+| 3 | `src/lib/auth/permissions.ts` | 11 handlers with a permission, plus both domain modules | privilege change |
+| 4 | `src/lib/auth/visibility.ts` | 6 repository call sites (`partnerRepository` x2, `dealRepository` x2, `mdfRepository` x2) and 2 service guards | cross-partner leak |
+| 5 | `src/domain/dealRegistration.ts` | deal transitions | approval bypass |
+
+(11 = 13 handlers minus the two that pass `{}`: the deal transition route and the session route.)
+
+## Exercises
+
+1. **Junior — Goal:** for `src/lib/auth/visibility.ts`, list every caller. **Check:** the six repository call sites plus `src/services/dealRegistrationService.ts:46` and `src/services/mdfService.ts:49`; `certificationService` reaches it indirectly through `partnerService.getPartner()`.
+2. **Mid — Goal:** explain why no file in `src/domain/` can be unit-tested without installing dependencies. **Check:** `src/domain/*.ts` -> `src/lib/errors.ts:1` -> `zod`. The scratch test worked around this by copying the logic and stubbing the two error classes.
+3. **Senior — Goal:** propose one structural change that would let `src/domain/` run dependency-free. **Check:** move the `AppError` hierarchy into a file with no imports and keep only `normalizeError` (the `ZodError` check) in `src/lib/errors.ts`; domain files import the former.
